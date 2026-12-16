@@ -1,4 +1,7 @@
 import 'package:flutter/foundation.dart';
+import 'package:kazumi/modules/bangumi/bangumi_interest.dart';
+import 'package:kazumi/utils/async_rate_limiter.dart';
+import 'package:kazumi/services/storage/bangumi_interest_store.dart';
 import 'package:kazumi/modules/collect/collect_sync_merger.dart';
 import 'package:kazumi/services/storage/storage.dart';
 import 'package:kazumi/services/logging/logger.dart';
@@ -52,6 +55,9 @@ class BangumiSyncService extends ChangeNotifier {
         await _connectConfiguredToken();
       }
       await GStorage.putSetting(SettingsKeys.bangumiSyncEnable, enabled);
+      if (!enabled) {
+        await BangumiInterestStore.instance.clear();
+      }
       notifyListeners();
     });
   }
@@ -75,6 +81,7 @@ class BangumiSyncService extends ChangeNotifier {
     try {
       final token = _configuredToken;
       final name = await _validateToken(token);
+      await BangumiInterestStore.instance.setAccount(name);
       _verifiedToken = token;
       _username = name;
     } catch (e) {
@@ -97,13 +104,16 @@ class BangumiSyncService extends ChangeNotifier {
       notifyListeners();
       try {
         final name = await _validateToken(token);
-        if (token != _configuredToken) {
+        final tokenChanged = token != _configuredToken;
+        await BangumiInterestStore.instance.setAccount(name,
+            commit: () =>
+                GStorage.putSetting(SettingsKeys.bangumiAccessToken, token));
+        if (tokenChanged) {
           await GStorage.putSetting(
             SettingsKeys.bangumiLastSyncReport,
             <String, dynamic>{},
           );
         }
-        await GStorage.putSetting(SettingsKeys.bangumiAccessToken, token);
         _verifiedToken = token;
         _username = name;
         _lastError = null;
@@ -191,6 +201,13 @@ class BangumiSyncService extends ChangeNotifier {
           GStorage.getSetting(SettingsKeys.bangumiSyncPriority),
         );
 
+        final interests = BangumiInterestStore.instance;
+        final write = interests.begin();
+        final session = interests.session;
+        final cachedIds = GStorage.collectibles.values
+            .where((entry) => entry.bangumiItem.type == 2 &&
+                interests.get(entry.bangumiItem.id) != null)
+            .map((entry) => entry.bangumiItem.id).toSet();
         final remoteCollection = await BangumiApi.getBangumiCollectibles(
           username: username,
           limit: 50,
@@ -203,12 +220,6 @@ class BangumiSyncService extends ChangeNotifier {
           priority: priority,
         );
         totalOperations = mergePlan.totalOperations;
-
-        if (totalOperations == 0) {
-          await saveReport();
-          onProgress?.call('未发现状态差异，无需同步', 1, 1);
-          return;
-        }
 
         if (mergePlan.localOnlyUploads.isNotEmpty) {
           onProgress?.call('正在上传本地新增状态', syncedCount, totalOperations);
@@ -273,7 +284,20 @@ class BangumiSyncService extends ChangeNotifier {
             );
           }
         }
-        onProgress?.call('Bangumi 状态同步完成', 1, 1);
+        final updates = <int, BangumiInterest?>{
+          for (final remote in remoteCollection) remote.bangumiId: remote.interest,
+        };
+        final missing = cachedIds.difference(updates.keys.toSet()).toList();
+        final limiter = AsyncRateLimiter(const Duration(milliseconds: 200));
+        for (var i = 0; i < missing.length; i++) {
+          if (!session.isActive) break;
+          onProgress?.call('正在核对个人评价', i, missing.length);
+          await limiter.acquire();
+          final item = await BangumiApi.getBangumiInfoByID(missing[i], personal: true);
+          if (item != null) updates[missing[i]] = item.interest;
+        }
+        await write.commit(updates);
+        onProgress?.call('Bangumi 状态与个人评价同步完成', 1, 1);
         await saveReport();
       } catch (e) {
         await saveReport(describeError(e));
