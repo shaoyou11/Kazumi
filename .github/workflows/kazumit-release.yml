@@ -1,6 +1,11 @@
 name: KazumiT iOS 定制发布
 on:
   workflow_dispatch:
+    inputs:
+      intel_fallback:
+        description: 使用 Intel 编译机补跑
+        type: boolean
+        default: false
   schedule:
     - cron: '37 20 */2 * *'
 permissions:
@@ -11,7 +16,7 @@ concurrency:
 jobs:
   release:
     if: github.repository == 'shaoyou11/Kazumi'
-    runs-on: macos-26-intel
+    runs-on: ${{ inputs.intel_fallback && 'macos-26-intel' || 'macos-26' }}
     timeout-minutes: 55
     steps:
       - uses: actions/checkout@v4
