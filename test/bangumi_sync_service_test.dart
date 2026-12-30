@@ -22,6 +22,7 @@ import 'package:kazumi/pages/search/search_page.dart';
 import 'package:kazumi/repositories/collect_repository.dart';
 import 'package:kazumi/repositories/search_history_repository.dart';
 import 'package:logger/logger.dart';
+import 'package:mobx/mobx.dart' as mobx;
 import 'package:path_provider_platform_interface/path_provider_platform_interface.dart';
 
 void main() {
@@ -159,8 +160,10 @@ void main() {
     final saving = bangumi.saveToken('  replacement-token  ');
     await started.future;
     expect(GStorage.getSetting(SettingsKeys.bangumiAccessToken), 'saved-token');
-    await BangumiClient.instance
-        .get('https://api.bgm.tv/v0/subjects/1', requiresAuth: true);
+    await BangumiClient.instance.get(
+      'https://api.bgm.tv/v0/subjects/1',
+      requiresAuth: true,
+    );
     expect(
       adapter.requests.last.headers['Authorization'],
       'Bearer saved-token',
@@ -392,6 +395,40 @@ void main() {
     expect(bangumi.lastSyncReport!.completed, 2);
   });
 
+  test('MobX observers refresh the persisted report without losing it on reconnect', () async {
+    final reports = <bool?>[];
+    final syncing = <bool>[];
+    final stopReports = mobx.reaction<bool?>(
+      (_) => bangumi.lastSyncReport?.failed,
+      reports.add,
+    );
+    final stopSyncing = mobx.reaction<bool>(
+      (_) => bangumi.isSyncing,
+      syncing.add,
+    );
+    addTearDown(stopReports);
+    addTearDown(stopSyncing);
+
+    adapter.respond = (_) async => _json({}, status: 503);
+    await expectLater(
+      bangumi.syncCollectibles(),
+      throwsA(isA<NetworkException>()),
+    );
+    expect(reports, [true]);
+    expect(syncing, [true, false]);
+
+    adapter.respond = (_) async => _user();
+    await bangumi.ping();
+    expect(reports, [true]);
+
+    adapter.respond = (r) async => r.uri.path == '/v0/me'
+        ? _user()
+        : _json({'data': [], 'total': 0, 'limit': 50});
+    await bangumi.syncCollectibles();
+    expect(reports, [true, false]);
+    expect(syncing, [true, false, true, false]);
+  });
+
   test(
     'switching account clears previous sync report after validation',
     () async {
@@ -410,7 +447,9 @@ void main() {
   testWidgets(
     'search page shows retry on failure, and empty state only after success',
     (tester) async {
-      await tester.runAsync(() => GStorage.putSetting(SettingsKeys.privateMode, true));
+      await tester.runAsync(
+        () => GStorage.putSetting(SettingsKeys.privateMode, true),
+      );
       adapter.respond = (_) async => _json({}, status: 401);
       final controller = SearchPageController(
         CollectRepository(),

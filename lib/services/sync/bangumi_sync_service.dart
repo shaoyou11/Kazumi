@@ -10,41 +10,58 @@ import 'package:kazumi/request/apis/bangumi_api.dart';
 import 'package:kazumi/request/core/network_exception.dart';
 import 'package:kazumi/utils/async_serial_queue.dart';
 import 'package:kazumi/services/sync/bangumi_sync_report.dart';
+import 'package:mobx/mobx.dart';
 
-class BangumiSyncService extends ChangeNotifier {
-  String _username = '';
-  String get username => initialized ? _username : '';
+part 'bangumi_sync_service.g.dart';
 
-  String? _verifiedToken;
-  bool get initialized =>
-      _verifiedToken != null && _verifiedToken == _configuredToken;
-
-  bool _isConnecting = false;
-  bool get isConnecting => _isConnecting;
-
-  String? _lastError;
-  String? get lastError => _lastError;
-
-  final _operations = AsyncSerialQueue();
-  bool _isSyncing = false;
-  bool get isSyncing => _isSyncing;
-  BangumiSyncReport? get lastSyncReport => BangumiSyncReport.fromJson(
-    GStorage.getSetting(SettingsKeys.bangumiLastSyncReport),
-  );
-
-  String get _configuredToken =>
-      GStorage.getSetting(SettingsKeys.bangumiAccessToken).trim();
-
+class BangumiSyncService extends _BangumiSyncService with _$BangumiSyncService {
   BangumiSyncService._internal();
   static final BangumiSyncService _instance = BangumiSyncService._internal();
   factory BangumiSyncService() => _instance;
 
+  static const describeError = _BangumiSyncService.describeError;
+}
+
+abstract class _BangumiSyncService with Store {
+  @observable
+  String _username = '';
+  String get username => initialized ? _username : '';
+
+  @observable
+  String? _verifiedToken;
+  bool get initialized =>
+      _verifiedToken != null && _verifiedToken == _configuredToken;
+
+  @readonly
+  bool _isConnecting = false;
+
+  @readonly
+  String? _lastError;
+
+  final _operations = AsyncSerialQueue();
+  final _syncing = Observable(false);
+  bool get isSyncing => _syncing.value;
+
+  // The report is persisted; track updates independently of connection state.
+  final _reportChanged = Atom(name: 'BangumiSyncService.lastSyncReport');
+  BangumiSyncReport? get lastSyncReport {
+    _reportChanged.reportRead();
+    return BangumiSyncReport.fromJson(
+      GStorage.getSetting(SettingsKeys.bangumiLastSyncReport),
+    );
+  }
+
+  String get _configuredToken =>
+      GStorage.getSetting(SettingsKeys.bangumiAccessToken).trim();
+
   @visibleForTesting
   void resetForTesting() {
-    _verifiedToken = null;
-    _username = '';
-    _lastError = null;
-    notifyListeners();
+    runInAction(() {
+      _verifiedToken = null;
+      _username = '';
+      _lastError = null;
+      _syncing.value = false;
+    });
   }
 
   Future<void> ping() => _operations.run(_connectConfiguredToken);
@@ -58,7 +75,6 @@ class BangumiSyncService extends ChangeNotifier {
       if (!enabled) {
         await BangumiInterestStore.instance.clear();
       }
-      notifyListeners();
     });
   }
 
@@ -75,24 +91,28 @@ class BangumiSyncService extends ChangeNotifier {
   }
 
   Future<void> _connectConfiguredToken() async {
-    _isConnecting = true;
-    _lastError = null;
-    notifyListeners();
+    runInAction(() {
+      _isConnecting = true;
+      _lastError = null;
+    });
     try {
       final token = _configuredToken;
       final name = await _validateToken(token);
       await BangumiInterestStore.instance.setAccount(name);
-      _verifiedToken = token;
-      _username = name;
+      runInAction(() {
+        _verifiedToken = token;
+        _username = name;
+      });
     } catch (e) {
-      _verifiedToken = null;
-      _username = '';
-      _lastError = describeError(e);
+      runInAction(() {
+        _verifiedToken = null;
+        _username = '';
+        _lastError = describeError(e);
+      });
       KazumiLogger().w('Bangumi: connection failed', error: e);
       rethrow;
     } finally {
-      _isConnecting = false;
-      notifyListeners();
+      runInAction(() => _isConnecting = false);
     }
   }
 
@@ -100,33 +120,38 @@ class BangumiSyncService extends ChangeNotifier {
   Future<void> saveToken(String value) {
     return _operations.run(() async {
       final token = value.trim();
-      _isConnecting = true;
-      notifyListeners();
+      runInAction(() => _isConnecting = true);
       try {
         final name = await _validateToken(token);
         final tokenChanged = token != _configuredToken;
-        await BangumiInterestStore.instance.setAccount(name,
-            commit: () =>
-                GStorage.putSetting(SettingsKeys.bangumiAccessToken, token));
+        await BangumiInterestStore.instance.setAccount(
+          name,
+          commit: () =>
+              GStorage.putSetting(SettingsKeys.bangumiAccessToken, token),
+        );
         if (tokenChanged) {
           await GStorage.putSetting(
             SettingsKeys.bangumiLastSyncReport,
             <String, dynamic>{},
           );
         }
-        _verifiedToken = token;
-        _username = name;
-        _lastError = null;
+        runInAction(() {
+          if (tokenChanged) _reportChanged.reportChanged();
+          _verifiedToken = token;
+          _username = name;
+          _lastError = null;
+        });
       } catch (e) {
         if (token == _configuredToken) {
-          _verifiedToken = null;
-          _username = '';
-          _lastError = describeError(e);
+          runInAction(() {
+            _verifiedToken = null;
+            _username = '';
+            _lastError = describeError(e);
+          });
         }
         rethrow;
       } finally {
-        _isConnecting = false;
-        notifyListeners();
+        runInAction(() => _isConnecting = false);
       }
     });
   }
@@ -135,7 +160,7 @@ class BangumiSyncService extends ChangeNotifier {
     if (error is NetworkException) {
       switch (error.statusCode) {
         case 401:
-          return 'Access Token 无效或已过期，请在「Bangumi 账号」中更换';
+          return 'Access Token 无效或已过期，请在同步设置中更换';
         case 403:
           return 'Bangumi 拒绝访问，请检查 Token 权限或稍后重试';
         case 429:
@@ -176,8 +201,7 @@ class BangumiSyncService extends ChangeNotifier {
     return _operations.run(() async {
       var syncedCount = 0;
       var totalOperations = 0;
-      _isSyncing = true;
-      notifyListeners();
+      runInAction(() => _syncing.value = true);
       Future<void> saveReport([String? error]) async {
         await GStorage.putSetting(
           SettingsKeys.bangumiLastSyncReport,
@@ -188,6 +212,7 @@ class BangumiSyncService extends ChangeNotifier {
             error: error,
           ).toJson(),
         );
+        runInAction(() => _reportChanged.reportChanged());
       }
 
       try {
@@ -205,9 +230,13 @@ class BangumiSyncService extends ChangeNotifier {
         final write = interests.begin();
         final session = interests.session;
         final cachedIds = GStorage.collectibles.values
-            .where((entry) => entry.bangumiItem.type == 2 &&
-                interests.get(entry.bangumiItem.id) != null)
-            .map((entry) => entry.bangumiItem.id).toSet();
+            .where(
+              (entry) =>
+                  entry.bangumiItem.type == 2 &&
+                  interests.get(entry.bangumiItem.id) != null,
+            )
+            .map((entry) => entry.bangumiItem.id)
+            .toSet();
         final remoteCollection = await BangumiApi.getBangumiCollectibles(
           username: username,
           limit: 50,
@@ -285,7 +314,8 @@ class BangumiSyncService extends ChangeNotifier {
           }
         }
         final updates = <int, BangumiInterest?>{
-          for (final remote in remoteCollection) remote.bangumiId: remote.interest,
+          for (final remote in remoteCollection)
+            remote.bangumiId: remote.interest,
         };
         final missing = cachedIds.difference(updates.keys.toSet()).toList();
         final limiter = AsyncRateLimiter(const Duration(milliseconds: 200));
@@ -293,7 +323,10 @@ class BangumiSyncService extends ChangeNotifier {
           if (!session.isActive) break;
           onProgress?.call('正在核对个人评价', i, missing.length);
           await limiter.acquire();
-          final item = await BangumiApi.getBangumiInfoByID(missing[i], personal: true);
+          final item = await BangumiApi.getBangumiInfoByID(
+            missing[i],
+            personal: true,
+          );
           if (item != null) updates[missing[i]] = item.interest;
         }
         await write.commit(updates);
@@ -304,8 +337,7 @@ class BangumiSyncService extends ChangeNotifier {
         KazumiLogger().e('Bangumi sync failed', error: e);
         rethrow;
       } finally {
-        _isSyncing = false;
-        notifyListeners();
+        runInAction(() => _syncing.value = false);
       }
     });
   }
